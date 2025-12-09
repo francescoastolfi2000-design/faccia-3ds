@@ -1,0 +1,328 @@
+<!DOCTYPE html>
+<html lang="it">
+<head>
+    <meta charset="UTF-8">
+    <title>Three.js - Face Particles 3D</title>
+    <style>
+        body { margin: 0; overflow: hidden; background-color: #050505; font-family: 'Segoe UI', sans-serif; }
+        
+        #container { position: absolute; top: 0; left: 0; width: 100vw; height: 100vh; z-index: 1; }
+        #pane-container { position: absolute; top: 10px; right: 10px; z-index: 1000; width: 300px; }
+        
+        /* UPLOAD BUTTON */
+        #upload-ui {
+            position: absolute; top: 50%; left: 50%; transform: translate(-50%, -50%);
+            z-index: 2000; text-align: center;
+            background: rgba(20, 20, 20, 0.9); padding: 40px; border-radius: 20px;
+            border: 2px solid #00ff88; box-shadow: 0 0 30px rgba(0, 255, 136, 0.3);
+        }
+        #upload-ui h1 { color: white; margin: 0 0 20px 0; font-size: 1.5rem; }
+        #file-input { display: none; }
+        .btn {
+            background: #00ff88; color: #000; padding: 15px 30px; font-weight: bold;
+            border: none; border-radius: 30px; cursor: pointer; font-size: 1rem;
+            transition: transform 0.2s;
+        }
+        .btn:hover { transform: scale(1.05); background: #fff; }
+
+        /* VIDEO SETUP */
+        .input_video { 
+            position: absolute; bottom: 0; left: 0; width: 100px; height: 100px; 
+            z-index: -1; opacity: 0; pointer-events: none;
+        }
+        
+        /* MARKER VISIVI */
+        .finger-marker { 
+            position: absolute; width: 16px; height: 16px; border-radius: 50%; 
+            z-index: 2000; pointer-events: none; transform: translate(-50%, -50%); display: none; 
+            border: 2px solid rgba(255, 255, 255, 0.9); box-shadow: 0 0 10px rgba(255,255,255,0.8); 
+        }
+        #marker-thumb { background-color: #ff0055; } 
+        #marker-index { background-color: #00ff88; }
+
+        /* STATUS */
+        #loading { 
+            position: absolute; top: 20px; left: 50%; transform: translateX(-50%); 
+            color: white; font-size: 1rem; pointer-events: none; z-index: 10; 
+            text-shadow: 0 0 10px rgba(0,0,0,0.5); display: none;
+        }
+    </style>
+    
+    <script type="importmap">
+        {
+            "imports": {
+                "three": "https://unpkg.com/three@0.160.0/build/three.module.js",
+                "three/addons/": "https://unpkg.com/three@0.160.0/examples/jsm/",
+                "tweakpane": "https://unpkg.com/tweakpane@4.0.1/dist/tweakpane.js"
+            }
+        }
+    </script>
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/camera_utils/camera_utils.js" crossorigin="anonymous"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/control_utils/control_utils.js" crossorigin="anonymous"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/hands/hands.js" crossorigin="anonymous"></script>
+</head>
+<body>
+
+    <div id="upload-ui">
+        <h1>Generatore Volto 3D</h1>
+        <p style="color:#aaa; margin-bottom:20px;">Carica la tua foto per trasformarla in particelle.</p>
+        <button class="btn" onclick="document.getElementById('file-input').click()">📁 SCEGLI FOTO</button>
+        <input type="file" id="file-input" accept="image/*">
+    </div>
+
+    <div id="loading">Elaborazione Immagine...</div>
+    
+    <div id="marker-thumb" class="finger-marker"></div> 
+    <div id="marker-index" class="finger-marker"></div>
+
+    <div id="pane-container"></div>
+    <div id="container"></div>
+    <video class="input_video" playsinline></video>
+
+    <script type="module">
+        import * as THREE from 'three';
+        import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+        import { Pane } from 'tweakpane';
+
+        // --- UTILS ---
+        function lerp(start, end, amt) { return (1 - amt) * start + amt * end; }
+        class SmoothedPoint { 
+            constructor() { this.x = 0; this.y = 0; } 
+            update(targetX, targetY, speed) { 
+                this.x = lerp(this.x, targetX, speed); 
+                this.y = lerp(this.y, targetY, speed); 
+            } 
+        }
+
+        // --- PARAMETRI ---
+        const params = { 
+            particleSize: 0.15, 
+            depthStrength: 5.0, // Quanto esce in fuori il 3D
+            density: 2, // Salta pixel (1 = tutti i pixel, 4 = meno pixel)
+            threshold: 0.1 // Taglia via lo sfondo nero se necessario
+        };
+
+        // --- 3D SETUP ---
+        const container = document.getElementById('container');
+        const scene = new THREE.Scene(); 
+        scene.fog = new THREE.FogExp2(0x050505, 0.01);
+
+        const camera = new THREE.PerspectiveCamera(60, window.innerWidth / window.innerHeight, 0.1, 1000); 
+        camera.position.z = 80;
+
+        const renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true });
+        renderer.setSize(window.innerWidth, window.innerHeight); 
+        renderer.setPixelRatio(window.devicePixelRatio);
+        container.appendChild(renderer.domElement);
+
+        const controls = new OrbitControls(camera, renderer.domElement); 
+        controls.enableDamping = true; controls.autoRotate = false;
+
+        const particlesGroup = new THREE.Group();
+        scene.add(particlesGroup);
+
+        // --- GESTIONE IMMAGINE -> PARTICELLE ---
+        let originalImageData = null; // Conserviamo i dati per rigenerare se cambiamo parametri
+
+        function processImage(image) {
+            document.getElementById('loading').innerText = "Generazione Particelle...";
+            document.getElementById('loading').style.display = 'block';
+
+            // 1. Disegna immagine su Canvas invisibile
+            const canvas = document.createElement('canvas');
+            // Ridimensioniamo l'immagine per performance se è troppo grande
+            const maxSize = 400; // Max larghezza/altezza per calcoli
+            let w = image.width;
+            let h = image.height;
+            
+            if (w > h) { if (w > maxSize) { h *= maxSize / w; w = maxSize; } }
+            else { if (h > maxSize) { w *= maxSize / h; h = maxSize; } }
+
+            canvas.width = w;
+            canvas.height = h;
+            const ctx = canvas.getContext('2d');
+            ctx.drawImage(image, 0, 0, w, h);
+            
+            // 2. Leggi i dati dei pixel
+            originalImageData = ctx.getImageData(0, 0, w, h);
+            generateParticles();
+        }
+
+        function generateParticles() {
+            if (!originalImageData) return;
+
+            // Rimuovi vecchie particelle
+            while(particlesGroup.children.length > 0){ 
+                const obj = particlesGroup.children[0];
+                obj.geometry.dispose(); obj.material.dispose();
+                particlesGroup.remove(obj); 
+            }
+
+            const { width, height, data } = originalImageData;
+            const positions = [];
+            const colors = [];
+            
+            // Centra l'immagine
+            const centerX = width / 2;
+            const centerY = height / 2;
+
+            const step = Math.floor(params.density); 
+
+            for (let y = 0; y < height; y += step) {
+                for (let x = 0; x < width; x += step) {
+                    const index = (y * width + x) * 4;
+                    const r = data[index] / 255;
+                    const g = data[index + 1] / 255;
+                    const b = data[index + 2] / 255;
+                    const alpha = data[index + 3];
+
+                    // Calcola luminosità per l'effetto 3D (Z)
+                    // Formula luminanza standard
+                    const brightness = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+
+                    // Ignora pixel trasparenti o troppo scuri (threshold)
+                    if (alpha > 0 && brightness > params.threshold) {
+                        const posX = (x - centerX) * 0.2; // Scala XY
+                        const posY = -(y - centerY) * 0.2; // Inverti Y perché canvas è top-down
+                        const posZ = brightness * params.depthStrength; // Z basata su luminosità
+
+                        positions.push(posX, posY, posZ);
+                        colors.push(r, g, b);
+                    }
+                }
+            }
+
+            const geometry = new THREE.BufferGeometry();
+            geometry.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
+            geometry.setAttribute('color', new THREE.Float32BufferAttribute(colors, 3));
+
+            const material = new THREE.PointsMaterial({
+                size: params.particleSize,
+                vertexColors: true,
+                blending: THREE.AdditiveBlending,
+                transparent: true,
+                opacity: 0.9,
+                depthWrite: false
+            });
+
+            const particles = new THREE.Points(geometry, material);
+            particlesGroup.add(particles);
+            
+            // Nascondi loading
+            document.getElementById('loading').style.display = 'none';
+        }
+
+        // --- GESTIONE UPLOAD ---
+        const fileInput = document.getElementById('file-input');
+        fileInput.addEventListener('change', (e) => {
+            const file = e.target.files[0];
+            if (file) {
+                const reader = new FileReader();
+                reader.onload = (event) => {
+                    const img = new Image();
+                    img.onload = () => {
+                        processImage(img);
+                        document.getElementById('upload-ui').style.display = 'none'; // Nascondi UI upload
+                    };
+                    img.src = event.target.result;
+                };
+                reader.readAsDataURL(file);
+            }
+        });
+
+        // --- UI TWEAKPANE ---
+        const pane = new Pane({ container: document.getElementById('pane-container'), title: 'Impostazioni Volto' });
+        
+        pane.addBinding(params, 'particleSize', { min: 0.01, max: 0.5, label: 'Dim. Punti' }).on('change', () => {
+            if(particlesGroup.children[0]) particlesGroup.children[0].material.size = params.particleSize;
+        });
+        
+        pane.addBinding(params, 'depthStrength', { min: 0, max: 20, label: 'Effetto 3D' }).on('change', generateParticles);
+        
+        pane.addBinding(params, 'density', { min: 1, max: 6, step: 1, label: 'Densità (Bassa=1)' }).on('change', generateParticles);
+        
+        pane.addBinding(params, 'threshold', { min: 0, max: 0.5, label: 'Taglia Sfondo' }).on('change', generateParticles);
+
+        pane.addButton({title: 'Carica Nuova Foto'}).on('click', () => {
+             document.getElementById('upload-ui').style.display = 'block';
+        });
+
+        // --- HAND TRACKING (Il tuo codice preferito) ---
+        let isPinchHeld = false;
+        let isRotating = false;
+        
+        const smoothHandPos = new SmoothedPoint(); 
+        let lastSmoothX = 0;
+        let lastSmoothY = 0;
+        const ROTATION_SPEED = 7.0;
+
+        const mThumb = document.getElementById('marker-thumb'); 
+        const mIndex = document.getElementById('marker-index');
+
+        function getDistance(p1, p2) { return Math.sqrt(Math.pow(p1.x - p2.x, 2) + Math.pow(p1.y - p2.y, 2)); }
+        
+        const videoElement = document.getElementsByClassName('input_video')[0];
+        
+        function onResults(results) {
+            if (results.multiHandLandmarks && results.multiHandLandmarks.length > 0) {
+                const hand = results.multiHandLandmarks[0];
+                const thumb = hand[4]; const index = hand[8];
+                
+                mThumb.style.display = 'block'; mThumb.style.left = (1-thumb.x)*100+'%'; mThumb.style.top = thumb.y*100+'%';
+                mIndex.style.display = 'block'; mIndex.style.left = (1-index.x)*100+'%'; mIndex.style.top = index.y*100+'%';
+
+                const dist = getDistance(thumb, index);
+                
+                if (dist < 0.06) {
+                    if (!isPinchHeld) {
+                        isPinchHeld = true;
+                        smoothHandPos.x = (thumb.x + index.x) / 2;
+                        smoothHandPos.y = (thumb.y + index.y) / 2;
+                        lastSmoothX = smoothHandPos.x;
+                        lastSmoothY = smoothHandPos.y;
+                    }
+
+                    controls.autoRotate = false;
+                    isRotating = true;
+                    
+                    const targetX = (thumb.x + index.x) / 2;
+                    const targetY = (thumb.y + index.y) / 2;
+                    smoothHandPos.update(targetX, targetY, 0.3);
+
+                    const deltaX = smoothHandPos.x - lastSmoothX;
+                    const deltaY = smoothHandPos.y - lastSmoothY;
+
+                    // Ruota il gruppo particelle
+                    particlesGroup.rotation.y -= deltaX * ROTATION_SPEED;
+                    particlesGroup.rotation.x += deltaY * ROTATION_SPEED;
+
+                    lastSmoothX = smoothHandPos.x;
+                    lastSmoothY = smoothHandPos.y;
+
+                } else if (dist > 0.09) {
+                    isPinchHeld = false; isRotating = false;
+                }
+            } else {
+                mThumb.style.display = 'none'; mIndex.style.display = 'none';
+                isRotating = false;
+            }
+        }
+
+        const hands = new Hands({locateFile: (file) => `https://cdn.jsdelivr.net/npm/@mediapipe/hands/${file}`}); 
+        hands.setOptions({ maxNumHands: 1, modelComplexity: 1, minDetectionConfidence: 0.5, minTrackingConfidence: 0.5 }); 
+        hands.onResults(onResults);
+        
+        const cameraUtils = new Camera(videoElement, { onFrame: async () => { await hands.send({image: videoElement}); }, width: 640, height: 480 }); 
+        cameraUtils.start().catch(e => console.error("Errore Camera", e));
+
+        function animate() {
+            requestAnimationFrame(animate);
+            controls.update();
+            renderer.render(scene, camera);
+        }
+        animate();
+
+        window.addEventListener('resize', () => { camera.aspect = window.innerWidth / window.innerHeight; camera.updateProjectionMatrix(); renderer.setSize(window.innerWidth, window.innerHeight); });
+    </script>
+</body>
+</html>
